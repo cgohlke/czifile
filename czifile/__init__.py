@@ -3,7 +3,7 @@
 from .czifile import *
 from .czifile import __all__, __doc__, __version__
 
-# constants are repeated for documentation
+# constants and types are repeated for documentation
 
 __version__ = __version__
 """Czifile version string."""
@@ -13,3 +13,9 @@ CONVERT_PIXELTYPE = CONVERT_PIXELTYPE
 
 :meta hide-value:
 """
+
+OutputType = OutputType
+"""Destination for image data."""
+
+SelectionValue = SelectionValue
+"""Selection of absolute coordinates along one dimension."""
