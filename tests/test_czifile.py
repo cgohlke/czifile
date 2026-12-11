@@ -27,9 +27,13 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Unittests for the czifile package.
 
-:Version: 2026.11.26
+:Version: 2026.12.12
 
 """
 
@@ -642,7 +646,7 @@ def test_output(
         else:
             out = 'memmap'
 
-        im = imread(filename, asxarray=asxarray, out=out)  # type: ignore[call-overload]
+        im = imread(filename, asxarray=asxarray, out=out)
 
         data = im.data if asxarray else im
         if output == 'ndarray':
@@ -1683,7 +1687,7 @@ def test_squeeze() -> None:
             10610736453,
         ),
         (
-            'SPIM_Compression_101.czi',
+            'SPIM_Compression_1001.czi',
             CziCompressionType(1001),
             (2, 501, 180, 1488),
             'uint16',
