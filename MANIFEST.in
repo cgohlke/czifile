@@ -7,6 +7,8 @@ include setup.py
 include czifile/py.typed
 
 exclude .env
+exclude .vscode
+exclude .vscode
 exclude .gitignore
 exclude *.code-workspace
 exclude bench*.py
