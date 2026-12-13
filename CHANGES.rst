@@ -4,6 +4,12 @@
 Revisions
 =========
 
+2026.12.12
+
+- Warn about invalid CZIFILE_* environment variables via warnings.
+- Update shared code.
+- Improve docstrings.
+
 2026.11.26
 
 - Add pyramid levels to images of merged scenes.
