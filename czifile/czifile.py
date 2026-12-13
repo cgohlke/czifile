@@ -29,6 +29,10 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 r"""Read Carl Zeiss image files (CZI).
 
 Czifile is a Python library for reading image data and metadata from
@@ -47,7 +51,7 @@ ZISRAW segments and file-level attachments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.11.26
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.14948581 <https://doi.org/10.5281/zenodo.14948581>`_
 
 Quickstart
@@ -70,15 +74,21 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.10, 3.15.2 64-bit
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
 - `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
 - `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2026.11.11
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.11.16 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Warn about invalid CZIFILE_* environment variables via warnings.
+- Update shared code.
+- Improve docstrings.
 
 2026.11.26
 
@@ -391,7 +401,7 @@ View the images and metadata in a CZI file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.11.26'
+__version__ = '2026.12.12'
 
 __all__ = [
     'CONVERT_PIXELTYPE',
@@ -422,7 +432,10 @@ __all__ = [
     'CziSubBlockDirectorySegmentData',
     'CziSubBlockSegmentData',
     'CziUnknownSegmentData',
+    'OutputType',
+    'SelectionValue',
     '__version__',
+    'create_output',
     'imread',
     'logger',
 ]
@@ -443,9 +456,10 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache, cached_property
-from typing import TYPE_CHECKING, ClassVar, cast, final, overload
+from typing import TYPE_CHECKING, ClassVar, cast, final, overload, override
 from xml.etree import ElementTree
 
 import imagecodecs
@@ -465,7 +479,7 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike, DTypeLike, NDArray
     from xarray import DataArray
 
-type OutputType = str | IO[bytes] | NDArray[Any] | None
+type OutputType = str | os.PathLike[Any] | IO[bytes] | NDArray[Any] | None
 type SelectionValue = int | slice | Sequence[int] | None
 
 
@@ -545,14 +559,14 @@ def imread(
     out: OutputType = None,
     **selection: SelectionValue,
 ) -> NDArray[Any] | DataArray:
-    """Return image data from CZI file as numpy array or xarray DataArray.
+    """Return image from CZI file as array.
 
     Parameters:
         file:
             File name or seekable binary stream.
         scene:
             Absolute S-coordinate(s) of scene(s) to read.
-            Defaults to the first available scene.
+            By default, read the first available scene.
             An ``int`` selects a single scene by its S-coordinate.
             A ``slice`` selects scenes whose S-coordinate falls within
             the range defined by the slice.
@@ -560,34 +574,38 @@ def imread(
             array.
             If ``None``, read all scenes merged into one array.
         roi:
-            Spatial region of interest in absolute pixel coordinates
-            ``(x, y, width, height)``.
+            Spatial region of interest in absolute pixel coordinates.
+            Specified as ``(x, y, width, height)``.
         pixeltype:
             Output pixel type.
-            If ``None``, use the pixel type of the image.
+            If ``None`` (default), use the pixel type of the image.
             When specified, tiles are converted during compositing.
         fillvalue:
             Value for pixels not covered by any subblock.
+            By default, uncovered pixels are zero-filled.
+            If ``None``, leave uncovered pixels uninitialized.
         storedsize:
             Return pixel data at stored resolution.
             Skip resampling of Airyscan and PALM tiles.
         squeeze:
-            If True, remove dimensions of length 1 from result.
+            Remove dimensions of length 1 from result.
         maxworkers:
             Maximum number of threads to decode subblock data.
-            By default, up to half the CPU cores are used.
+            By default, use up to half the CPU cores.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
         asxarray:
-            If True, return an xarray DataArray instead of a numpy array.
+            Return image as xarray DataArray instead of NumPy array.
         out:
-            Output destination for image data.
-            Passed to :py:meth:`CziImage.asarray`
-            or :py:meth:`CziImage.asxarray`.
+            Destination for image data.
+            By default, create a new NumPy array.
+            To write into an existing array, pass a writable, initialized
+            NumPy array of compatible shape and dtype.
+            Other options are described in :py:func:`create_output`.
         **selection:
-            Dimension selections forwarded to :py:meth:`CziImage.__call__`.
+            Dimension selections passed to :py:meth:`CziImage.__call__`.
 
     """
     with CziFile(file, squeeze=squeeze, memmap=memmap) as czi:
@@ -617,21 +635,28 @@ def imread(
 class BinaryFile:
     """Binary file.
 
-    :Version: 2026.11.1
+    :Version: 2026.12.4
 
     Parameters:
         file:
             File name, seekable binary stream, fsspec OpenFile, or mmap.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
             Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
             ``mmap.mmap`` objects are always accessed directly.
+
+    Raises:
+        TypeError:
+            File is a text stream, or an unsupported type.
+        ValueError:
+            Invalid file name, extension, mode, or stream.
+            File stream is not seekable.
 
     Notes:
         Memory mapping can improve random-access read performance on large
@@ -643,14 +668,7 @@ class BinaryFile:
         or ``set_lock(True)`` was called.
 
         This class is shared (inlined) among many modules, for example,
-        czifile, liffile, sdtfile, orifile, obffile, ptufile, and fbdfile.
-
-    Raises:
-        TypeError:
-            File is a text stream, or an unsupported type.
-        ValueError:
-            Invalid file name, extension, or stream.
-            File stream is not seekable.
+        czifile, liffile, sdtfile, oirfile, obffile, ptufile, and fbdfile.
 
     """
 
@@ -667,7 +685,7 @@ class BinaryFile:
 
     def __init__(
         self,
-        file: str | os.PathLike[str] | IO[bytes],
+        file: str | os.PathLike[str] | IO[bytes] | mmap.mmap,
         /,
         *,
         mode: Literal['r', 'r+'] | None = None,
@@ -709,7 +727,7 @@ class BinaryFile:
                 )
                 raise TypeError(msg)
 
-            self._fh = file
+            self._fh = file  # type: ignore[assignment]
             if not self._is_seekable(self._fh):
                 msg = f'{file=!r} is not seekable'
                 raise ValueError(msg)
@@ -806,7 +824,7 @@ class BinaryFile:
 
     @property
     def dirname(self) -> str:
-        """Directory containing file, or empty string if no path available."""
+        """Directory of file, or empty string if no path is available."""
         return os.path.dirname(self._path)
 
     @property
@@ -820,7 +838,7 @@ class BinaryFile:
 
     @property
     def attrs(self) -> dict[str, Any]:
-        """Selected metadata as dict."""
+        """Selected metadata."""
         return {'name': self.name, 'filepath': self.filepath}
 
     @property
@@ -833,7 +851,7 @@ class BinaryFile:
 
         Parameters:
             enabled:
-                If true, use a threading.RLock, else a no-op lock.
+                If ``True``, use ``threading.RLock``, else use no-op lock.
                 Has no effect when memory-mapped I/O is active.
                 Do not call while other threads access the file.
 
@@ -848,8 +866,10 @@ class BinaryFile:
         """Write bytes to file at given offset.
 
         Parameters:
-            offset: Byte offset from start of file.
-            data: Data to write.
+            offset:
+                Byte offset from start of file.
+            data:
+                Data to write.
 
         """
         mv = self._mv
@@ -878,8 +898,10 @@ class BinaryFile:
         the memory map (and associated file resources/lock) alive.
 
         Parameters:
-            offset: Byte offset from start of file.
-            size: Number of bytes to read. If ``-1``, read to end of file.
+            offset:
+                Byte offset from start of file.
+            size:
+                Number of bytes to read. If ``-1``, read to end of file.
 
         """
         # hot path for small reads; regular streams reject bad arguments
@@ -903,8 +925,10 @@ class BinaryFile:
         """Read bytes from file at given offset into existing buffer.
 
         Parameters:
-            offset: Byte offset from start of file.
-            buffer: Flat, writable uint8 numpy array to read into.
+            offset:
+                Byte offset from start of file.
+            buffer:
+                Flat, writable NumPy array.
 
         Returns:
             Number of bytes read.
@@ -945,11 +969,12 @@ class BinaryFile:
         writable: bool = False,
         truncate: bool | None = False,
     ) -> NDArray[Any]:
-        """Read numpy array from file at given offset.
+        """Read NumPy array from file at given offset.
 
         For memory-mapped files, returned data are exposed directly as a
-        NumPy array view of the mapping (zero copy). Keeping that array alive
-        may keep the memory map (and associated file resources/lock) alive.
+        NumPy array view of the mapping (zero copy).
+        Keeping that array alive may keep the memory map (and associated file
+        resources/lock) alive.
 
         Parameters:
             offset:
@@ -959,7 +984,7 @@ class BinaryFile:
             dtype:
                 Array element type.
             copy:
-                If true, always return a detached copy in main memory.
+                Always return detached copy in main memory.
                 For memory-mapped files, bypass the direct-view fast path.
             writable:
                 By default, return read-only array from memory-mapped file.
@@ -968,7 +993,8 @@ class BinaryFile:
                 Has no effect for non-memory-mapped files (always writable).
             truncate:
                 Allow partial reads of array.
-                If None, log error on partial read.
+                If ``None``, log error on partial read.
+                If ``False``, raise ValueError on partial read.
 
         """
         dtype = numpy.dtype(dtype)
@@ -977,7 +1003,7 @@ class BinaryFile:
         mv = self._mv
         if mv is not None:
             if offset < 0 or count < -1:
-                # slicing would silently misread; regular streams raise
+                # slicing would silently misread, regular streams raise
                 msg = f'{offset=} < 0 or {count=} < -1'
                 raise ValueError(msg)
             if count == -1:
@@ -995,7 +1021,7 @@ class BinaryFile:
                 if not writable and array.flags.writeable:
                     array.flags.writeable = False
         elif count > -1:
-            # read directly; routing through _read_into adds per-call overhead
+            # read directly, routing through _read_into adds per-call overhead
             fh = self._fh
             nbytes = count * itemsize
             # do not allocate more than available for corrupted sizes
@@ -1004,7 +1030,7 @@ class BinaryFile:
             array = numpy.empty(count, dtype)
             with self._lock:
                 fh.seek(offset)
-                # array.data builds slow PEP 3118 format for structured dtypes
+                # array.data builds slow temporary format for structured dtypes
                 n = fh.readinto(array)  # type: ignore[attr-defined]
         else:
             if count < -1:
@@ -1088,6 +1114,7 @@ class BinaryFile:
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self._name!r}>'
 
@@ -1104,26 +1131,31 @@ class CziSegmentNotFoundError(ValueError):
 class CziFile(BinaryFile):
     """Read image and metadata from Carl Zeiss Image (CZI) file.
 
-    CziFile instances must be closed with :py:meth:`CziFile.close`, which
-    is automatically called when using the 'with' context manager.
+    CziFile instances are not thread-safe. Attributes are read-only unless
+    the corresponding property defines a setter.
 
-    CziFile instances are not thread-safe. All attributes are read-only.
+    CziFile instances must be closed with :py:meth:`close`, which
+    is automatically called when using the ``with`` context manager.
 
     Parameters:
         file:
             CZI file to read.
-            CZI header must be at start of open file objects.
+            The CZI header must be at start of open file objects.
         mode:
-            File open mode if ``file`` is file name. Defaults to ``'r'``.
+            File open mode if ``file`` is a file name.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
         squeeze:
-            If True, remove dimensions of length 1 from results.
+            Remove dimensions of length 1 from results.
 
     Raises:
-        CziFileError: File is not a valid ZISRAW file.
+        CziFileError:
+            File is not a CZI file or is corrupted.
 
     Notes:
         Opening a file with ``mode='r+'`` enables in-place modification
@@ -1182,6 +1214,7 @@ class CziFile(BinaryFile):
         self._cache = DecodeCache()
         self._auto_cache = True
 
+    @override
     def __enter__(self) -> Self:
         super().__enter__()
         if self.writable:
@@ -1192,6 +1225,7 @@ class CziFile(BinaryFile):
             self.header.update_pending = True
         return self
 
+    @override
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
@@ -1234,8 +1268,8 @@ class CziFile(BinaryFile):
 
         Parameters:
             kind:
-                CziSegment identifier or sequence of identifiers to match.
-                By default, all segments are returned.
+                Segment identifier or sequence of identifiers to match.
+                If ``None`` (default), return all segments.
 
         """
         kinds: frozenset[str] | None
@@ -1265,13 +1299,14 @@ class CziFile(BinaryFile):
     def metadata(self, *, asdict: bool) -> str | dict[str, Any]: ...
 
     def metadata(self, *, asdict: bool = False) -> str | dict[str, Any]:
-        """Return data of CziMetadataSegmentData from file.
+        """Return metadata from file as XML string or dictionary.
 
-        Return an empty string, or ``{}`` when ``asdict=True``, if no
-        CziMetadataSegmentData is found.
+        Return an empty string, or empty dictionary when ``asdict=True``,
+        if no :py:class:`CziMetadataSegmentData` is found.
 
         Parameters:
-            asdict: Return metadata as dict instead of XML.
+            asdict:
+                Return metadata as dictionary instead of XML.
 
         """
         if asdict:
@@ -1296,7 +1331,7 @@ class CziFile(BinaryFile):
 
     @cached_property
     def xml_element(self) -> ElementTree.Element | None:
-        """Parsed XML root element of CZI metadata, or ``None``."""
+        """Parsed XML root element of CZI metadata, if any."""
         xml_str = self.metadata()
         if not xml_str:
             return None
@@ -1304,7 +1339,7 @@ class CziFile(BinaryFile):
 
     @cached_property
     def metadata_segment(self) -> CziMetadataSegmentData | None:
-        """Metadata segment data, or ``None`` if not found."""
+        """Metadata segment data, if any."""
         if self.header.metadata_position:
             segment = CziSegment(self, self.header.metadata_position)
             if segment.sid == CziMetadataSegmentData.SID:
@@ -1323,8 +1358,8 @@ class CziFile(BinaryFile):
     def subblock_directory(self) -> tuple[CziDirectoryEntryDV, ...]:
         """All directory entries in file.
 
-        Uses subblock directory segment if available, else searches for
-        subblock segments in file.
+        Uses the subblock directory segment if available, else searches for
+        subblock segments in the file.
         Entries of subblocks in other files of a multi-file set are
         excluded.
 
@@ -1342,7 +1377,7 @@ class CziFile(BinaryFile):
                     if entry.file_part in {0, file_part}
                 )
                 if len(own) != len(entries):
-                    logger().warning(
+                    logger().error(
                         f'ignoring {len(entries) - len(own)} subblocks in '
                         'other files of multi-file CZI (not supported)'
                     )
@@ -1453,7 +1488,15 @@ class CziFile(BinaryFile):
         self,
         directory: str | os.PathLike[Any] | None = None,
     ) -> None:
-        """Save all attachments to files."""
+        """Save all attachments to files.
+
+        Parameters:
+            directory:
+                Directory for attachments.
+                If ``None``, save to a subdirectory named after the CZI file
+                with an ``'.attachments'`` suffix.
+
+        """
         if directory is None:
             directory = self.filepath + '.attachments'
         os.makedirs(directory, exist_ok=True)
@@ -1461,10 +1504,10 @@ class CziFile(BinaryFile):
             attachment.save(directory=directory)
 
     @cached_property
-    def timestamps(self) -> NDArray[Any] | None:
-        """Timestamps from TimeStamps attachment, or ``None``.
+    def timestamps(self) -> NDArray[numpy.float64] | None:
+        """Timestamps from TimeStamps attachment, if any.
 
-        Values are float64. The unit depends on the CZI producer:
+        The unit depends on the CZI producer:
         some files store seconds relative to the start of acquisition,
         others store OLE Automation Dates (days since 1899-12-30).
 
@@ -1491,12 +1534,12 @@ class CziFile(BinaryFile):
         out: OutputType = None,
         **selection: SelectionValue,
     ) -> NDArray[Any]:
-        """Return image data from file as numpy array.
+        """Return image data as NumPy array.
 
         Parameters:
             scene:
                 Absolute S-coordinate(s) of scene(s) to read.
-                Defaults to the first available scene.
+                By default, read the first available scene.
                 An ``int`` selects a single scene by its S-coordinate.
                 A ``slice`` selects scenes whose S-coordinate falls
                 within the range defined by the slice.
@@ -1505,8 +1548,8 @@ class CziFile(BinaryFile):
                 If ``None``, read all scenes merged into one array.
                 Use ``czi.scenes.keys()`` to enumerate valid values.
             roi:
-                Spatial region of interest in absolute pixel coordinates
-                ``(x, y, width, height)``.
+                Spatial region of interest in absolute pixel coordinates.
+                Specified as ``(x, y, width, height)``.
                 If ``None``, read the entire image.
             pixeltype:
                 Output pixel type.
@@ -1514,21 +1557,20 @@ class CziFile(BinaryFile):
                 When specified, tiles are converted during compositing.
             fillvalue:
                 Value for pixels not covered by any subblock.
+                By default, uncovered pixels are zero-filled.
+                If ``None``, leave them uninitialized.
             storedsize:
                 Return pixel data at stored resolution.
                 Skip resampling of Airyscan and PALM tiles.
             maxworkers:
                 Maximum number of threads to decode subblock data.
-                By default, up to half the CPU cores are used.
+                By default, use up to half the CPU cores.
             out:
-                Output destination for image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of compatible shape and dtype.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
             **selection:
                 Dimension selections forwarded to :py:meth:`CziImage.__call__`.
 
@@ -1564,12 +1606,12 @@ class CziFile(BinaryFile):
         out: OutputType = None,
         **selection: SelectionValue,
     ) -> DataArray:
-        """Return image data from file as xarray DataArray.
+        """Return image and metadata as xarray DataArray.
 
         Parameters:
             scene:
                 Absolute S-coordinate(s) of scene(s) to read.
-                Defaults to the first available scene.
+                By default, read the first available scene.
                 An ``int`` selects a single scene by its S-coordinate.
                 A ``slice`` selects scenes whose S-coordinate falls
                 within the range defined by the slice.
@@ -1577,8 +1619,8 @@ class CziFile(BinaryFile):
                 one DataArray.
                 If ``None``, read all scenes merged into one DataArray.
             roi:
-                Spatial region of interest in absolute pixel coordinates
-                ``(x, y, width, height)``.
+                Spatial region of interest in absolute pixel coordinates.
+                Specified as ``(x, y, width, height)``.
                 If ``None``, read the entire image.
             pixeltype:
                 Output pixel type.
@@ -1586,21 +1628,20 @@ class CziFile(BinaryFile):
                 When specified, tiles are converted during compositing.
             fillvalue:
                 Value for pixels not covered by any subblock.
+                By default, uncovered pixels are zero-filled.
+                If ``None``, leave them uninitialized.
             storedsize:
                 Return pixel data at stored resolution.
                 Skip resampling of Airyscan and PALM tiles.
             maxworkers:
                 Maximum number of threads to decode subblock data.
-                By default, up to half the CPU cores are used.
+                By default, use up to half the CPU cores.
             out:
-                Output destination for backing NumPy array.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of compatible shape and dtype.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
             **selection:
                 Dimension selections forwarded to :py:meth:`CziImage.__call__`.
 
@@ -1624,11 +1665,13 @@ class CziFile(BinaryFile):
             fillvalue=fillvalue, maxworkers=maxworkers, out=out
         )
 
+    @override
     def __repr__(self) -> str:
         ls = len(self.scenes)
         scenes = '1 scene' if ls == 1 else f'{ls} scenes'
         return f'<{self.__class__.__name__} {self._name!r} {scenes}>'
 
+    @override
     def __str__(self) -> str:
         entries = self.filtered_subblock_directory
         return indent(
@@ -1647,23 +1690,23 @@ class CziFile(BinaryFile):
 class CziImage:
     """Filtered view of image data in a CZI file.
 
-    A CziImage represents a subset of subblock directory entries,
+    CziImage represents a subset of subblock directory entries,
     filtered by scene, dimension selection, or pyramid level.
 
     All attributes are read-only.
 
     Parameters:
         parent:
-            CziFile instance providing file access.
+            CZI file containing image data.
         directory_entries:
             Subblock directory entries for this image view.
         name:
             Display name incorporating scene and selection info.
         squeeze:
-            If true, remove dimensions of length 1 from results.
+            Remove dimensions of length 1 from results.
         roi:
-            Spatial region of interest in absolute pixel coordinates
-            ``(x, y, width, height)``.
+            Spatial region of interest in absolute pixel coordinates.
+            Specified as ``(x, y, width, height)``.
             If ``None``, use the full extent.
         pixeltype:
             Output pixel type override.
@@ -1672,16 +1715,15 @@ class CziImage:
             When set, :py:attr:`dtype`, :py:attr:`shape`, and
             :py:meth:`asarray` all reflect the requested type.
         storedsize:
-            If true, return pixel data at the stored resolution
-            instead of resampling to the logical size.
-            Airyscan sub-sampled tiles are returned at their smaller
-            stored size; PALM super-resolution tiles at their larger
-            stored size.
-            Raises ``ValueError`` when subblocks have non-uniform
+            Return pixel data at stored resolution without resampling
+            to the logical size.
+            Return Airyscan sub-sampled tiles at their smaller stored size.
+            Return PALM super-resolution tiles at their larger stored size.
+            Raises ValueError when subblocks have non-uniform
             stored-to-logical ratios (apply a dimension selection
             first to make ratios uniform).
         selection:
-            Dimension selections as mapping of dimension name to
+            Dimension selections as mapping of dimension names to
             ``int``, ``slice``, ``Sequence[int]``, or ``None``.
 
     Notes:
@@ -1701,7 +1743,7 @@ class CziImage:
         A ``slice`` selects subblocks whose coordinate falls within the range
         defined by the slice start/stop/step, all interpreted as absolute
         coordinate values (not positional offsets).
-        ``ValueError`` is raised if the selection matches no subblocks.
+        ValueError is raised if the selection matches no subblocks.
         The dimensions ``X``, ``Y``, and ``S`` (color samples) are excluded
         from ``**selection``: use ``roi`` for spatial cropping and
         :py:class:`CziScenes` (:py:attr:`CziFile.scenes`) for scene selection.
@@ -1732,16 +1774,15 @@ class CziImage:
         other dimension access. Here, S-coordinate refers to scene indices,
         not the sample dimension ``S``.
         ``czi.scenes[4]`` selects the scene whose S-coordinate is 4 in the
-        file. ``KeyError`` is raised for an unknown S-coordinate.
+        file. KeyError is raised for an unknown S-coordinate.
         ``czi.scenes(scene=slice(2, 5))`` returns a merged image of all
         scenes whose S-coordinate falls in ``range(2, 5)``. S-coordinates
         within the range that are absent from the file are silently skipped,
-        and ``KeyError`` is raised only when the range is entirely empty.
+        and KeyError is raised only when the range is entirely empty.
         Use ``czi.scenes.keys()`` to enumerate valid S-coordinate keys.
-        :py:attr:`scene_indices` on a :py:class:`CziImage` returns the
-        S-coordinate(s) as a sorted tuple: ``(4,)`` for a single scene,
-        ``(0, 1)`` for a merged two-scene image, or ``None`` for files
-        without an explicit S dimension.
+        :py:attr:`CziImage.scene_indices` returns the S-coordinate(s) as
+        a sorted tuple: ``(4,)`` for a single scene, ``(0, 1)`` for a merged
+        two-scene image, or ``None`` for files without an explicit S dimension.
         Roundtrip: ``czi.scenes(scene=image.scene_indices)`` reconstructs
         the same image.
 
@@ -1788,12 +1829,12 @@ class CziImage:
         storedsize: bool | None = None,
         **selection: SelectionValue,
     ) -> CziImage:
-        """Return new CziImage with dimension selection and/or ROI.
+        """Return new CziImage with selection or ROI applied.
 
         Parameters:
             roi:
-                Spatial region of interest in absolute pixel coordinates
-                ``(x, y, width, height)``.
+                Spatial region of interest in absolute pixel coordinates.
+                Specified as ``(x, y, width, height)``.
             pixeltype:
                 Output pixel type override.
                 If ``None``, inherit any existing override from this image.
@@ -1820,15 +1861,15 @@ class CziImage:
 
         Raises:
             TypeError:
-                If this CziImage already has a ROI applied, or if a
+                If this image already has a ROI applied, or if a
                 dimension selection is requested on an image that already
                 has a dimension selection or ROI applied.
                 Applying a ROI to an image that already has a dimension
                 selection is permitted (one level of chaining only):
                 ``image(C=0)(roi=...)`` works, but further calls on the
-                result always raise ``TypeError``.
+                result always raise TypeError.
             ValueError:
-                If roi width or height is not positive, or if a
+                If ``roi`` width or height is not positive, or if a
                 dimension name is unknown or spatial.
 
         Example::
@@ -2009,19 +2050,19 @@ class CziImage:
 
     @cached_property
     def scene_indices(self) -> tuple[int, ...] | None:
-        """Absolute S-coordinates of this image's scene(s), or None.
+        """Absolute S-coordinates of this image's scene(s), if any.
 
-        Return a sorted tuple of S-coordinate values as stored in the CZI
-        file - the same values used as keys in :py:class:`CziScenes`.
+        S-coordinate values as stored in the CZI file, or ``None`` if absent.
+        The same values used as keys in :py:class:`CziScenes`.
 
         * Single scene at S=2: ``(2,)``
         * Merged scenes S=0 and S=1: ``(0, 1)``
         * All merged scenes: sorted S-coordinate values present in the
           image, for example ``(2, 4, 7)``
-        * File with no explicit S dimension (implicit): ``None``
+        * File with no explicit S dimension (implicit single scene): ``None``
 
         Roundtrip: ``czi.scenes(scene=image.scene_indices)`` reproduces this
-        image. Return ``None`` for implicit single-scene files.
+        image.
 
         """
         seen = sorted(
@@ -2184,8 +2225,8 @@ class CziImage:
 
         Map dimension to tuple of:
 
-        - *offset*: coordinate value of first pixel.
-        - *scale*: step between consecutive pixels
+        - ``offset``: coordinate value of first pixel.
+        - ``scale``: step between consecutive pixels
           (0 if irregular or only one pixel along that axis).
 
         Only axes with physical coordinates are included.
@@ -2248,10 +2289,10 @@ class CziImage:
 
     @cached_property
     def _coords_c(self) -> tuple[float, ...] | None:
-        """Numeric channel coordinate values in nanometres, or None.
+        """Numeric channel coordinate values in nanometers, if any.
 
-        Return DetectionWavelength midpoints or parsed float channel names
-        or None for non-numeric channels.
+        Return ``DetectionWavelength`` midpoints or parsed float channel
+        names, or ``None`` for non-numeric channels.
 
         """
         dims = self.dims
@@ -2306,7 +2347,7 @@ class CziImage:
         metadata), it is absent from :py:attr:`coord_offsets`,
         :py:attr:`coord_scales`, and :py:attr:`coord_units`.
 
-        C uses the midpoint of ``DetectionWavelength`` in nanometres from
+        C uses the midpoint of ``DetectionWavelength`` in nanometers from
         :py:attr:`channels` when that field is present for every channel in
         the slice and the ranges are mutually non-overlapping (narrow
         spectral bins, for example LSM980 spectral imaging). When the ranges
@@ -2393,7 +2434,12 @@ class CziImage:
 
     @cached_property
     def mpp(self) -> tuple[float, float] | None:
-        """Pixel spacing in micrometer as (mpp-x, mpp-y), or None."""
+        """Pixel spacing in micrometers as (mpp-x, mpp-y), if any.
+
+        ``None`` when the X or Y coordinate is missing or has
+        non-positive spacing.
+
+        """
         cx = self._coords.get('X')
         cy = self._coords.get('Y')
         if cx is None or cy is None or cx[1] <= 0.0 or cy[1] <= 0.0:
@@ -2402,11 +2448,12 @@ class CziImage:
 
     @cached_property
     def datetime(self) -> numpy.datetime64 | None:
-        """Acquisition start datetime from file metadata, or None.
+        """Acquisition start datetime from file metadata, if any.
 
         Parsed from the ``AcquisitionDateAndTime`` XML field.
         Timezone information is stripped before parsing.
-        Return None when the field is absent, contains the zero sentinel
+
+        ``None`` when the field is absent, contains the zero sentinel
         (``0001-01-01T00:00:00``), or cannot be parsed.
 
         """
@@ -2419,10 +2466,10 @@ class CziImage:
     def channels(self) -> dict[str, dict[str, Any]]:
         """Per-channel metadata keyed by channel name.
 
-        Return a dict keyed by channel name (falling back to channel Id
+        A dictionary keyed by channel name (falling back to channel Id
         when no name is available).
 
-        Each value is a dict whose keys are XML tag names from the
+        Each value is a dictionary whose keys are XML tag names from the
         ZISRAW ``Channel`` element (``ExcitationWavelength``,
         ``DetectionWavelength``, ``Fluor``, ``AcquisitionMode``, etc.)
         plus display-setting fields (``DyeName``, ``DyeMaxExcitation``,
@@ -2530,7 +2577,7 @@ class CziImage:
     def objective(self) -> dict[str, Any]:
         """Objective lens metadata keyed by XML tag name.
 
-        Return a dict containing a subset of the Objective XML element
+        A dictionary containing a subset of the Objective XML element
         tags defined in the ZISRAW specification.
 
         """
@@ -2568,7 +2615,7 @@ class CziImage:
 
     @cached_property
     def attrs(self) -> dict[str, Any]:
-        """Image metadata as dict."""
+        """Selected image metadata."""
         result: dict[str, Any] = {
             'filepath': self._parent._path,
         }
@@ -2598,7 +2645,9 @@ class CziImage:
 
     @cached_property
     def levels(self) -> list[CziImage]:
-        """Pyramid levels. ``levels[0]`` is this image.
+        """Pyramid levels.
+
+        ``levels[0]`` is this image.
 
         Images returned by :py:class:`CziScenes` include the downsampled
         pyramid levels of the selected scenes. Levels missing in any of the
@@ -2625,17 +2674,17 @@ class CziImage:
 
     @property
     def is_upsampled(self) -> bool:
-        """Subblocks are stored sub-sampled and expanded on read (Airyscan)."""
+        """Image is upsampled from sub-sampled subblocks (Airyscan)."""
         return self._subblock_layout.is_upsampled
 
     @property
     def is_downsampled(self) -> bool:
-        """Subblocks are stored above logical resolution (PALM)."""
+        """Image is downsampled from super-resolution subblocks (PALM)."""
         return self._subblock_layout.is_downsampled
 
     @property
     def storedsize(self) -> bool:
-        """Return pixel data at stored resolution without resampling."""
+        """Image data are returned at stored resolution without resampling."""
         return self._storedsize
 
     def asarray(
@@ -2645,23 +2694,22 @@ class CziImage:
         maxworkers: int | None = None,
         out: OutputType = None,
     ) -> NDArray[Any]:
-        """Return image data from file as numpy array.
+        """Return image data as NumPy array.
 
         Parameters:
             fillvalue:
                 Value for pixels not covered by any subblock.
+                By default, uncovered pixels are zero-filled.
+                If ``None``, leave them uninitialized.
             maxworkers:
                 Maximum number of threads to decode subblock data.
-                By default, up to half the CPU cores are used.
+                By default, use up to half the CPU cores.
             out:
-                Output destination for image data.
-                If ``None``, create a new NumPy array in main memory.
-                If ``'memmap'``, create a memory-mapped array in a
-                temporary file.
-                If a ``numpy.ndarray``, a writable, initialized array
-                of compatible shape and dtype.
-                If a ``file name`` or ``open file``, create a
-                memory-mapped array in the specified file.
+                Destination for image data.
+                By default, create a new NumPy array.
+                To write into an existing array, pass a writable, initialized
+                NumPy array of compatible shape and dtype.
+                Other options are described in :py:func:`create_output`.
 
         """
         dest_pixeltype = self.pixeltype
@@ -2961,12 +3009,13 @@ class CziImage:
         return out
 
     def asxarray(self, **kwargs: Any) -> DataArray:
-        """Return image data as xarray DataArray.
+        """Return image and selected metadata as xarray DataArray.
 
         Parameters:
             **kwargs:
-                Keyword arguments forwarded to :py:meth:`asarray`:
-                ``fillvalue``, ``maxworkers``, and ``out``.
+                Keyword arguments passed to :py:meth:`asarray`.
+                Supported arguments are ``fillvalue``, ``maxworkers``, and
+                ``out``.
 
         """
         from xarray import DataArray
@@ -2986,33 +3035,31 @@ class CziImage:
         maxcache: int | None = None,
         **sizes: int | None,
     ) -> CziImageChunks:
-        """Return image chunks as CziImage views.
+        """Return lazy container of image chunks.
 
-        Each chunk is a :py:class:`CziImage` with the full API including
+        Each chunk is a :py:class:`CziImage` view with the full API including
         :py:meth:`asarray`, :py:meth:`asxarray`, :py:attr:`bbox`,
         :py:attr:`dims`, :py:attr:`sizes`, and :py:meth:`__call__`.
 
         Parameters:
             squeeze:
-                Whether to drop size-1 dimensions from each chunk.
+                Drop size-1 dimensions from each chunk.
                 When ``False``, size-1 axes such as the single T or Z index
                 per chunk are retained in :py:attr:`~CziImage.dims` and
                 :py:attr:`~CziImage.shape`.
             maxcache:
-                Number of decoded subblock arrays to cache during iteration.
-                Only active when :py:attr:`CziFile.maxcache` is ``None``
-                (auto mode, the default).
-                ``None`` (default) derive the size from the chunk and
-                subblock sizes.
-                Pass 0 to disable caching, or an explicit positive integer
-                to set the temporary FIFO cache size for this iteration.
+                Maximum number of decoded subblocks to cache during iteration.
+                Only active when :py:attr:`CziFile.maxcache` is ``None``.
+                By default, derive the cache size from the chunk and subblock
+                sizes. Pass ``0`` to disable caching or a positive integer to
+                set the cache size explicitly.
                 See :py:class:`CziImageChunks` for details.
             **sizes:
                 Chunk size specification as keyword arguments.
                 Keys are dimension names, values control behavior:
 
-                - *Absent* non-spatial dimension: iterated one-at-a-time.
-                - *Absent* spatial dimension (Y, X): kept in full.
+                - Absent non-spatial dimension: iterated one-at-a-time.
+                - Absent spatial dimension (Y, X): kept in full.
                 - ``None`` value: full axis kept in each chunk.
                 - ``int`` value: axis batched into groups of that size.
                   For spatial dimensions, this produces a tiling grid.
@@ -3056,10 +3103,11 @@ class CziImage:
 
         Each element is ``stored_shape / shape`` for the corresponding dim.
         Values > 1.0 for PALM, < 1.0 for Airyscan, 1.0 for normal.
-        Empty tuple when storedsize is False or no entries.
+        Empty tuple when ``storedsize`` is ``False`` or no entries.
 
         Raises:
-            ValueError: Entries have non-uniform stored-to-logical ratios.
+            ValueError:
+                Entries have non-uniform stored-to-logical ratios.
 
         """
         if not self._storedsize or not self._entries:
@@ -3283,10 +3331,11 @@ class CziImage:
         tuple[CziDirectoryEntryDV, ...],  # entries in sorted order
         int,  # maximum entry width in X
     ]:
-        """Cached spatial index over _entries sorted by X start.
+        """Cached spatial index over ``_entries`` sorted by X start.
 
-        Used by _spatial_index_filter for fast ROI lookup.
-        Dimension indices x_idx/y_idx are read from _subblock_layout.
+        Used by ``_spatial_index_filter`` for fast ROI lookup.
+        Dimension indices ``x_idx`` and ``y_idx`` are read from
+        ``_subblock_layout``.
 
         """
         x_idx = self._subblock_layout.x_idx
@@ -3307,10 +3356,14 @@ class CziImage:
         """Return entries overlapping the given ROI using the spatial index.
 
         Parameters:
-            rx: ROI left edge (absolute X coordinate).
-            ry: ROI top edge (absolute Y coordinate).
-            rw: ROI width in pixels.
-            rh: ROI height in pixels.
+            rx:
+                ROI left edge (absolute X coordinate).
+            ry:
+                ROI top edge (absolute Y coordinate).
+            rw:
+                ROI width in pixels.
+            rh:
+                ROI height in pixels.
 
         """
         x_idx = self._subblock_layout.x_idx
@@ -3362,6 +3415,7 @@ class CziImage:
             return 1
         return default_maxworkers()
 
+    @override
     def __repr__(self) -> str:
         n = len(self.levels)
         levels = f' {n} levels' if n > 1 else ''
@@ -3400,32 +3454,30 @@ class CziImageChunks:
 
     Parameters:
         image:
-            Source CziImage.
+            Source image.
         sizes:
-            Chunk size specification as mapping of dimension name to
-            ``int`` or ``None``.
-            Values control behavior:
+            Chunk-size mapping keyed by dimension name.
+            Values are ``int`` or ``None`` and control behavior:
 
-            - *Absent* non-spatial dimension: iterated one-at-a-time.
-            - *Absent* spatial dimension (Y, X): kept in full.
+            - Absent non-spatial dimension: iterated one-at-a-time.
+            - Absent spatial dimension (Y, X): kept in full.
             - ``None`` value: full axis kept in each chunk.
             - ``int`` value: axis batched into groups of that size.
               For spatial dimensions, this produces a tiling grid.
         squeeze:
-            Whether to drop size-1 dimensions from each chunk.
+            Drop size-1 dimensions from each chunk.
         maxcache:
-            Maximum number of decoded subblock arrays to cache during
-            iteration.
-            Only active when :py:attr:`CziFile.maxcache` is ``None``
-            (auto mode, the default).
-            If ``None`` (default), size the cache to hold all subblocks
-            that can overlap one spatial chunk, including all non-spatial
-            planes within the chunk, based on the chunk sizes and
+            Maximum number of decoded subblocks to cache during iteration.
+            Only active when :py:attr:`CziFile.maxcache` is ``None`` (automatic
+            mode).
+            If ``None``, size the cache to hold all subblocks that can overlap
+            one spatial chunk, including all non-spatial planes within the
+            chunk, based on the chunk sizes and
             :py:attr:`CziImage.subblock_sizes`.
             The size is capped at the number of subblocks and 64.
             Caching is disabled if neither X nor Y is tiled.
-            If 0, disable caching.
-            If a positive integer, use it as cache size.
+            Pass ``0`` to disable caching or a positive integer to set the
+            cache size explicitly.
             The cache is set on the parent :py:class:`CziFile` for the
             duration of iteration and restored on exit.
 
@@ -3506,7 +3558,7 @@ class CziImageChunks:
             self._maxcache = maxcache
 
     def __len__(self) -> int:
-        """Number of chunks."""
+        """Return number of chunks."""
         _, combos, grid = self._chunk_axes
         n = len(combos)
         if grid is not None:
@@ -3686,15 +3738,18 @@ class CziImageChunks:
     ]:
         """Return (iter_dims, coord_combos, spatial_grid).
 
-        iter_dims:
-            Non-spatial dimension names that are iterated.
-        coord_combos:
-            Cartesian product of coordinate values or slices for each
-            iterated dimension.
-        spatial_grid:
-            Tuple of ``(x, y, w, h)`` ROI tuples for spatial tiling
-            in absolute CZI pixel coordinates, or ``None`` when no
-            spatial tiling is requested.
+        Returns:
+            Tuple of iter_dims, coord_combos, and spatial_grid.
+
+            - iter_dims:
+              Non-spatial dimension names that are iterated.
+            - coord_combos:
+              Cartesian product of coordinate values or slices for each
+              iterated dimension.
+            - spatial_grid:
+              Tuple of ``(x, y, w, h)`` ROI tuples for spatial tiling
+              in absolute CZI pixel coordinates, or ``None`` when no
+              spatial tiling is requested.
 
         """
         raw = self._image._raw_sizes
@@ -3790,19 +3845,20 @@ class CziImageChunks:
 
         return tuple(iter_dims), coord_combos, spatial_grid
 
+    @override
     def __repr__(self) -> str:
         dims = ', '.join(f'{k}: {v}' for k, v in self._sizes.items())
         return f'<{self.__class__.__name__} {len(self)} chunks ({dims})>'
 
 
 class CziScenes(collections.abc.Mapping[int, CziImage]):
-    """Mapping of scene S-coordinates to :py:class:`CziImage` instances.
+    """Mapping of scene S-coordinates to CziImage instances.
 
     Keys are the absolute S-coordinate values stored in the CZI file.
     For files that have no explicit scene (S) dimension, the single
     implicit scene is exposed under the synthetic key ``0``.
 
-    Full :py:class:`collections.abc.Mapping` interface is provided::
+    Full ``collections.abc.Mapping`` interface is provided::
 
         scenes[s]        # CziImage for scene S=s
         s in scenes      # True when S=s is a valid key
@@ -3883,12 +3939,11 @@ class CziScenes(collections.abc.Mapping[int, CziImage]):
                 For files without an explicit S dimension, use ``0`` (or
                 ``None``).
             roi:
-                Spatial region of interest in absolute pixel coordinates
-                ``(x, y, width, height)``.
-                Applied to the resulting CziImage.
+                Spatial region of interest in absolute pixel coordinates.
+                Specified as ``(x, y, width, height)`` and applied to the
+                resulting image.
             **selection:
-                Dimension selections forwarded to
-                :py:meth:`CziImage.__call__`.
+                Dimension selections forwarded to :py:meth:`CziImage.__call__`.
 
         Raises:
             KeyError:
@@ -3930,11 +3985,13 @@ class CziScenes(collections.abc.Mapping[int, CziImage]):
         image._scene_keys = key_set
         return image
 
+    @override
     def __getitem__(self, key: int, /) -> CziImage:
-        """Return CziImage for scene with S-coordinate *key*.
+        """Return CziImage for scene with S-coordinate ``key``.
 
         Raises:
-            KeyError: If *key* is not a valid scene S-coordinate.
+            KeyError:
+                If ``key`` is not a valid scene S-coordinate.
 
         """
         if key not in self._scene_indices:
@@ -3945,12 +4002,14 @@ class CziScenes(collections.abc.Mapping[int, CziImage]):
             self._cache[key] = self._make_image(key)
         return self._cache[key]
 
+    @override
     def __iter__(self) -> Iterator[int]:
         """Iterate over scene S-coordinate keys in ascending order."""
         return iter(self._scene_indices)
 
+    @override
     def __len__(self) -> int:
-        """Number of scenes."""
+        """Return number of scenes."""
         return len(self._scene_indices)
 
     def _make_image(self, key: int, /) -> CziImage:
@@ -4061,9 +4120,11 @@ class CziScenes(collections.abc.Mapping[int, CziImage]):
             keys.append(s)
         return tuple(keys)
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {len(self._scene_indices)}>'
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self), *(repr(im) for im in self.values()))
 
@@ -4076,14 +4137,13 @@ class CziSegment:
             CZI file to read from.
         offset:
             Position of segment in file.
-            If ``None``, use current file position.
 
     """
 
     __slots__ = ('sid', 'offset', 'allocated_size', 'used_size', '_czifile')
 
     sid: CziSegmentId
-    """CziSegment identifier."""
+    """Segment identifier."""
 
     offset: int
     """Position of segment in file."""
@@ -4138,9 +4198,11 @@ class CziSegment:
         """Read and return segment payload."""
         return self.sid.read_segment_data(self)
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self.sid} @ {self.offset}>'
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -4153,7 +4215,7 @@ class CziSegmentData(metaclass=abc.ABCMeta):
     """Abstract base class for segment data."""
 
     SID: str
-    """CziSegment identifier."""
+    """Segment identifier."""
 
     @abc.abstractmethod
     def __init__(self, segment: CziSegment, /) -> None:
@@ -4164,6 +4226,7 @@ class CziSegmentData(metaclass=abc.ABCMeta):
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
 
+    @override
     def __repr__(self) -> str:
         return (
             f'<{self.__class__.__name__} {self.SID!r} '
@@ -4177,7 +4240,8 @@ class CziFileHeaderSegmentData(CziSegmentData):
     Contains global file metadata such as file version and GUID.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -4248,10 +4312,12 @@ class CziFileHeaderSegmentData(CziSegmentData):
         self.file_guid = uuid.UUID(bytes=file_guid)
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -4269,7 +4335,8 @@ class CziMetadataSegmentData(CziSegmentData):
     Contains global image metadata in UTF-8 encoded XML format.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -4304,6 +4371,7 @@ class CziMetadataSegmentData(CziSegmentData):
         self.xml_offset = segment.data_offset + 256
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
@@ -4316,6 +4384,7 @@ class CziMetadataSegmentData(CziSegmentData):
         xml = xml.replace(b'\r\n', b'\n').replace(b'\r', b'\n')  # ???
         return xml.decode()
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self), self.data())
 
@@ -4327,7 +4396,8 @@ class CziSubBlockSegmentData(CziSegmentData):
     contiguous pixel data.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -4406,6 +4476,7 @@ class CziSubBlockSegmentData(CziSegmentData):
             raise CziFileError(msg)
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
@@ -4442,7 +4513,7 @@ class CziSubBlockSegmentData(CziSegmentData):
 
         Parameters:
             asdict:
-                If true, return metadata as dict, else XML (default).
+                Return metadata as dictionary instead of XML.
             fixesc:
                 Replace ``&lt;`` and ``&gt;`` with ``<`` and ``>``.
                 Fixes frequent, unparsable XML elements.
@@ -4464,11 +4535,12 @@ class CziSubBlockSegmentData(CziSegmentData):
 
     @property
     def datetime(self) -> numpy.datetime64 | None:
-        """Acquisition datetime from subblock metadata, or None.
+        """Acquisition datetime from subblock metadata, if any.
 
         Parsed from the ``Tags/AcquisitionTime`` XML field.
         Timezone information is stripped before parsing.
-        Return None when the field is absent, contains the zero sentinel
+
+        ``None`` when the field is absent, contains the zero sentinel
         (``0001-01-01T00:00:00``), or cannot be parsed.
 
         """
@@ -4508,12 +4580,12 @@ class CziSubBlockSegmentData(CziSegmentData):
                 Return undecoded data from file.
             copy:
                 Return owned copy detached from the file mapping.
-                If true (default), always return an array that owns its
-                data. If false, an uncompressed mmap-backed subblock may
+                If ``True`` (default), always return an array that owns its
+                data.
+                If ``False``, an uncompressed memory-mapped subblock may
                 return a borrowed view.
                 If ``raw=True`` and ``copy=False``, return undecoded bytes
-                directly from :py:meth:`BinaryFile._read_at` (zero-copy for
-                memory-mapped files).
+                directly as a ``memoryview`` when the file is memory-mapped.
 
         """
         de: CziDirectoryEntryDV = self.directory_entry
@@ -4611,7 +4683,7 @@ class CziSubBlockSegmentData(CziSegmentData):
                 if rest > 0 and image.size % rest == 0:
                     adjusted[i] = image.size // rest
                     if product(adjusted) == image.size:
-                        logger().debug(
+                        logger().warning(
                             f'stored_shape {shape} does not match decoded '
                             f'size {image.size}: adjusting dim {i} '
                             f'{s} -> {adjusted[i]}'
@@ -4672,12 +4744,13 @@ class CziSubBlockSegmentData(CziSegmentData):
         return tuple(attachments)
 
     def mask(self) -> NDArray[Any] | None:
-        """Return subblock validity mask, or ``None`` if absent.
+        """Return subblock validity mask, if any.
 
-        The mask is a boolean ndarray of shape ``(height, width)``
+        The mask is a boolean NumPy array of shape ``(height, width)``
         where ``True`` indicates a pixel that was written by the encoder.
         ``False`` pixels are gaps - they were not covered by the sensor
         and should be treated as background.
+
         The compositing code in :py:meth:`CziImage.asarray` uses this
         mask to avoid overwriting already-composited pixels with gap
         values.
@@ -4718,6 +4791,7 @@ class CziSubBlockSegmentData(CziSegmentData):
         mask = imagecodecs.packints_decode(data[16:], bool, 1, runlen=width)
         return mask.reshape((height, width))
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -4804,7 +4878,7 @@ class CziDirectoryEntryDV:
     """Mosaic tile index, -1 if undefined."""
 
     scene_index: int
-    """CziScene index, -1 if undefined."""
+    """Scene index, -1 if undefined."""
 
     is_pyramid: bool
     """Pixel data is sub- or supersampled along some dimensions."""
@@ -4813,7 +4887,7 @@ class CziDirectoryEntryDV:
     """Decoder function for pixel data, or None if uncompressed."""
 
     storage_size: int
-    """Number of bytes used to store CziDirectoryEntryDV."""
+    """Number of bytes used to store directory entry."""
 
     _start_coordinate_raw: bytes
 
@@ -4897,10 +4971,14 @@ class CziDirectoryEntryDV:
 
     @staticmethod
     def read_file_position(fh: IO[bytes], /) -> int:
-        """Return position of associated :py:class:`CziSubBlockSegmentData`.
+        """Return position of associated subblock segment.
+
+        The segment can be read with :py:class:`CziSubBlockSegmentData`.
 
         Parameters:
-            fh: File handle to read from.
+            fh:
+                File handle positioned at start of entry.
+                Advanced to the end of the entry.
 
         """
         (
@@ -4941,7 +5019,7 @@ class CziDirectoryEntryDV:
 
     @property
     def dtype(self) -> numpy.dtype:
-        """Numpy data type of pixel type."""
+        """NumPy data type of pixel type."""
         return self.pixel_type.dtype
 
     @property
@@ -4973,7 +5051,8 @@ class CziDirectoryEntryDV:
         dimension without filtering, keyed by :py:class:`CziDimensionType`.
 
         Parameters:
-            fh: Binary file to read from.
+            fh:
+                Binary file to read from.
 
         """
         data = fh._read_at(self.offset + 32, self.dimensions_count * 20)
@@ -4991,7 +5070,8 @@ class CziDirectoryEntryDV:
         """Return associated subblock segment data from file.
 
         Parameters:
-            czifile: CZI file to read from.
+            czifile:
+                CZI file to read from.
 
         """
         pos = self.file_position
@@ -5060,9 +5140,9 @@ class CziDirectoryEntryDV:
 
         Parameters:
             parent:
-                CziFile instance providing file access.
+                CZI file containing image data.
             squeeze:
-                If true, remove dimensions of length 1.
+                Remove dimensions of length 1.
             pixeltype:
                 Output pixel type override.
                 If ``None``, use the pixel type of this entry.
@@ -5079,9 +5159,11 @@ class CziDirectoryEntryDV:
             storedsize=storedsize,
         )
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} @ {self.offset}>'
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -5101,7 +5183,8 @@ class CziDimensionEntryDV1:
     """Dimension Entry - Schema DV.
 
     Parameters:
-        data: Byte stream of dimension entry.
+        data:
+            Byte stream of dimension entry.
 
     """
 
@@ -5145,6 +5228,7 @@ class CziDimensionEntryDV1:
         """Dimension entry schema type."""
         return 'DV1'
 
+    @override
     def __repr__(self) -> str:
         return (
             f'<{self.__class__.__name__} '
@@ -5155,6 +5239,7 @@ class CziDimensionEntryDV1:
             f'{self.stored_size}>'
         )
 
+    @override
     def __str__(self) -> str:
         return repr(self)
 
@@ -5162,10 +5247,12 @@ class CziDimensionEntryDV1:
 class CziSubBlockDirectorySegmentData(CziSegmentData):
     """ZISRAWDIRECTORY segment data.
 
-    Contains entries of any kind, currently only CziDirectoryEntryDV.
+    Contains entries of any kind, currently only
+    :py:class:`CziDirectoryEntryDV`.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -5196,15 +5283,15 @@ class CziSubBlockDirectorySegmentData(CziSegmentData):
 
     @staticmethod
     def file_positions(fh: IO[bytes], /) -> tuple[int, ...]:
-        """Return file positions of associated ``SubBlock`` segments.
+        """Return file positions of associated SubBlock segments.
 
-        Lightweight alternative to full parsing: reads only the file
-        offsets without constructing :py:class:`CziDirectoryEntryDV`
-        objects. Useful for recovery or when only segment locations
-        are needed.
+        Lightweight alternative to full parsing: read only the file offsets
+        without constructing :py:class:`CziDirectoryEntryDV` objects.
+        Useful for recovery or when only segment locations are needed.
 
         Parameters:
-            fh: File handle to read from.
+            fh:
+                File handle to read from.
 
         """
         entry_count = int.from_bytes(
@@ -5216,6 +5303,7 @@ class CziSubBlockDirectorySegmentData(CziSegmentData):
         )
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
@@ -5229,6 +5317,7 @@ class CziSubBlockDirectorySegmentData(CziSegmentData):
     def __iter__(self) -> Iterator[CziDirectoryEntryDV]:
         return iter(self.entries)
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self), *self.entries)
 
@@ -5239,7 +5328,8 @@ class CziAttachmentSegmentData(CziSegmentData):
     Contains binary or text data as specified in :py:attr:`attachment_entry`.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -5276,6 +5366,7 @@ class CziAttachmentSegmentData(CziSegmentData):
         self.data_offset = offset + 256  # 16 + 128 + 112 reserved
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
@@ -5290,10 +5381,10 @@ class CziAttachmentSegmentData(CziSegmentData):
         Parameters:
             filename:
                 Name of file to save attachment.
-                Defaults to :py:meth:`CziAttachmentEntryA1.filename`.
+                Defaults to :py:attr:`CziAttachmentEntryA1.filename`.
             directory:
                 Directory for attachment.
-                Defaults to current directory.
+                Defaults to the current directory.
 
         """
         if not filename:
@@ -5323,13 +5414,13 @@ class CziAttachmentSegmentData(CziSegmentData):
 
         Parameters:
             raw:
-                If true, return contents as bytes, else return decoded
-                contents according to
+                Return contents as bytes.
+                If ``False``, decode contents according to
                 :py:attr:`CziContentFileType.read_content`.
             copy:
                 Return owned copy detached from the file mapping.
                 Only applies when ``raw=True``.
-                If false and the file is memory-mapped, may return
+                If ``False`` and the file is memory-mapped, may return
                 a ``memoryview``.
 
         """
@@ -5340,6 +5431,7 @@ class CziAttachmentSegmentData(CziSegmentData):
             return bytes(data) if copy else data
         return self.attachment_entry.content_file_type.read_content(data)
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self), self.attachment_entry)
 
@@ -5374,7 +5466,7 @@ class CziAttachmentEntryA1:
     """Name of attachment."""
 
     file_position: int
-    """Position of associated :py:class:`CziAttachmentSegmentData` in file."""
+    """Position of associated attachment segment in file."""
 
     file_part: int
     """Part number in multi-file scenarios."""
@@ -5408,10 +5500,11 @@ class CziAttachmentEntryA1:
 
     @staticmethod
     def read_file_position(fh: IO[bytes], /) -> int:
-        """Return position of associated :py:class:`CziAttachmentSegmentData`.
+        """Return position of associated attachment segment.
 
         Parameters:
-            fh: File handle to read from.
+            fh:
+                File handle to read from.
 
         """
         schema_type, file_position = struct.unpack('<2s10xq', fh.read(20))
@@ -5447,7 +5540,8 @@ class CziAttachmentEntryA1:
         """Return associated attachment segment data from file.
 
         Parameters:
-            czifile: CZI file to read from.
+            czifile:
+                CZI file to read from.
 
         """
         segmentdata = CziSegment(czifile, self.file_position).data()
@@ -5455,9 +5549,11 @@ class CziAttachmentEntryA1:
             return cast(CziAttachmentSegmentData, segmentdata)
         return cast(CziDeletedSegmentData, segmentdata)
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self.name!r} @ {self.offset}>'
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -5470,10 +5566,13 @@ class CziAttachmentEntryA1:
 
 
 class CziAttachmentDirectorySegmentData(CziSegmentData):
-    """ZISRAWATTDIR segment data. Sequence of CziAttachmentEntryA1.
+    """ZISRAWATTDIR segment data.
+
+    Contains sequence of :py:class:`CziAttachmentEntryA1`.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -5509,7 +5608,8 @@ class CziAttachmentDirectorySegmentData(CziSegmentData):
         are needed.
 
         Parameters:
-            fh: File handle to read from.
+            fh:
+                File handle to read from.
 
         """
         entry_count = int.from_bytes(
@@ -5521,6 +5621,7 @@ class CziAttachmentDirectorySegmentData(CziSegmentData):
         )
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
@@ -5534,15 +5635,19 @@ class CziAttachmentDirectorySegmentData(CziSegmentData):
     def __iter__(self) -> Iterator[CziAttachmentEntryA1]:
         return iter(self.entries)
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self), *self.entries)
 
 
 class CziDeletedSegmentData(CziSegmentData):
-    """DELETED segment data. Ignore.
+    """DELETED segment data.
+
+    Segment content is ignored.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -5559,19 +5664,24 @@ class CziDeletedSegmentData(CziSegmentData):
         self._segment = segment
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
 
+    @override
     def __str__(self) -> str:
         return repr(self)
 
 
 class CziUnknownSegmentData(CziSegmentData):
-    """Unknown segment data. Ignore.
+    """Unknown segment data.
+
+    Segment content is ignored.
 
     Parameters:
-        segment: Associated segment.
+        segment:
+            Associated segment.
 
     """
 
@@ -5586,19 +5696,22 @@ class CziUnknownSegmentData(CziSegmentData):
         logger().warning(f'Unknown segment {segment!r}')
 
     @property
+    @override
     def segment(self) -> CziSegment:
         """Parent segment associated with data."""
         return self._segment
 
+    @override
     def __str__(self) -> str:
         return repr(self)
 
 
 class CziEventListEntry:
-    """CziEventListEntry content schema.
+    """Event list entry content schema.
 
     Parameters:
-        data: Byte stream of event list entry.
+        data:
+            Byte stream of event list entry.
 
     """
 
@@ -5628,12 +5741,14 @@ class CziEventListEntry:
         )
         self.event_type = CziEventType(event_type)
 
+    @override
     def __repr__(self) -> str:
         return (
             f'<{self.__class__.__name__} '
             f'{self.event_type.name!r} @ {self.time}s>'
         )
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self), self.description)
 
@@ -5641,24 +5756,25 @@ class CziEventListEntry:
 class CziSubBlockLayout:
     """Layout flags describing how subblocks map to image grid.
 
-    Attributes:
+    Parameters:
         is_upsampled:
-            Subblocks are stored sub-sampled and must be expanded on read
-            (Airyscan fast-scan: ``stored_shape < shape`` with
-            ``pyramid_type == NONE``).
+            Subblocks are stored sub-sampled and must be expanded on read.
+            Airyscan fast-scan:
+            ``stored_shape < shape`` with ``pyramid_type == NONE``.
         is_pyramid_level:
-            Image is downsampled pyramid overview, not full resolution
-            (``stored_shape < shape`` with ``pyramid_type != NONE``).
+            Image is downsampled pyramid overview, not full resolution.
+            ``stored_shape < shape`` with ``pyramid_type != NONE``.
         is_downsampled:
-            Subblocks are stored at higher than logical resolution and
-            must be reduced on read (PALM super-resolution:
-            ``stored_shape > shape`` with ``pyramid_type == NONE``).
+            Subblocks are stored above logical resolution.
+            They must be reduced on read.
+            PALM super-resolution:
+            ``stored_shape > shape`` with ``pyramid_type == NONE``.
         x_idx:
-            Index of ``'X'`` dimension in reference dims tuple,
-            or ``-1`` if absent.
+            Index of ``'X'`` in the reference dimensions.
+            Returns ``-1`` if absent.
         y_idx:
-            Index of ``'Y'`` dimension in reference dims tuple,
-            or ``-1`` if absent.
+            Index of ``'Y'`` in the reference dimensions.
+            Returns ``-1`` if absent.
 
     """
 
@@ -5685,6 +5801,7 @@ class CziSubBlockLayout:
         self.x_idx = x_idx
         self.y_idx = y_idx
 
+    @override
     def __repr__(self) -> str:
         return (
             f'{self.__class__.__name__}('
@@ -5704,7 +5821,8 @@ def read_event_list(
     CZEVL EventList content schema.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     _, number = struct.unpack_from('<ii', data)
@@ -5726,7 +5844,8 @@ def read_time_stamps(data: bytes | memoryview, /) -> NDArray[Any]:
     to the start of acquisition or OLE Automation Dates.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     _, number = struct.unpack_from('<ii', data)
@@ -5739,7 +5858,8 @@ def read_focus_positions(data: bytes | memoryview, /) -> NDArray[Any]:
     CZFOC FocusPositions content schema.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     _, number = struct.unpack_from('<ii', data)
@@ -5754,7 +5874,8 @@ def read_lookup_table(
     CZLUT LookupTables content schema.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     size = len(data)
@@ -5811,7 +5932,8 @@ def read_xml(data: bytes | memoryview, /) -> str:
     """Return XML from bytes.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     return bytes(data).rstrip(b'\x00').decode()
@@ -5821,7 +5943,8 @@ def read_jpeg(data: bytes | memoryview, /) -> NDArray[Any]:
     """Return decoded JPEG image from bytes.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     return imagecodecs.jpeg_decode(data)
@@ -5831,7 +5954,8 @@ def read_czi(data: bytes | memoryview, /) -> NDArray[Any]:
     """Return image from embedded CZI file.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     return imread(io.BytesIO(data))
@@ -5841,7 +5965,8 @@ def read_gzip(data: bytes | memoryview, /) -> bytes:
     """Return decoded GZIP stream from bytes.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     return bytes(imagecodecs.gzip_decode(data))
@@ -5851,14 +5976,15 @@ def read_bytes(data: bytes | memoryview, /) -> bytes:
     """Return bytes copy from bytes or memoryview.
 
     Parameters:
-        data: Raw attachment data.
+        data:
+            Raw attachment data.
 
     """
     return bytes(data)
 
 
 class CziSegmentId(enum.StrEnum):
-    """CziSegment identifier."""
+    """Segment identifier."""
 
     UNKNOWN = '', CziUnknownSegmentData
     """Unknown segment."""
@@ -5887,6 +6013,7 @@ class CziSegmentId(enum.StrEnum):
     read_segment_data: Callable[[CziSegment], CziSegmentData]
     """Callable that parses payload for this segment identifier."""
 
+    @override
     def __new__(
         cls,
         value: str,
@@ -5910,6 +6037,7 @@ class CziSegmentId(enum.StrEnum):
         """
         return self.encode('cp1252').ljust(16, b'\x00')
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> Self:
         if not isinstance(value, str):
@@ -5980,6 +6108,7 @@ class CziContentFileType(enum.StrEnum):
     read_content: Callable[[bytes | memoryview], Any]
     """Callable that decodes attachment content for this file type."""
 
+    @override
     def __new__(
         cls,
         value: str,
@@ -5991,6 +6120,7 @@ class CziContentFileType(enum.StrEnum):
         obj.read_content = read_content
         return obj
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> CziContentFileType:
         # logger().warning(f'unknown content file type {value!r}')
@@ -6046,6 +6176,7 @@ class CziDimensionType(enum.StrEnum):
     # SAMPLE = 'S'
     # """Color component."""
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> CziDimensionType:
         logger().warning(f'unknown dimension type {value!r}')
@@ -6098,15 +6229,16 @@ class CziPixelType(enum.IntEnum):
     """64-bit floating point."""
 
     dtype: numpy.dtype[Any]
-    """Numpy data type of pixel type."""
+    """NumPy data type of pixel type."""
 
     samples: int
     """Number of samples in pixel type."""
 
+    @override
     def __new__(
         cls, value: int, dtype: str = 'u1', samples: int = 1, /
     ) -> Self:
-        """Create enum member with associated numpy dtype and sample count."""
+        """Create enum member with associated NumPy dtype and sample count."""
         obj = int.__new__(cls, value)
         obj._value_ = value
         obj.dtype = numpy.dtype(dtype)
@@ -6114,6 +6246,7 @@ class CziPixelType(enum.IntEnum):
         PIXELTYPE[obj.dtype, samples] = obj
         return obj
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> CziPixelType:
         logger().warning(f'unknown pixel type {value!r}')
@@ -6126,7 +6259,7 @@ class CziPixelType(enum.IntEnum):
 
     @staticmethod
     def get(dtype: DTypeLike, samples: int) -> CziPixelType:
-        """Return pixel type matching dtype and samples."""
+        """Return pixel type matching ``dtype`` and ``samples``."""
         return PIXELTYPE[numpy.dtype(dtype), samples]
 
 
@@ -6170,12 +6303,14 @@ class CziCompressionType(enum.IntEnum):
     SYSTEMRAW = 1000  # 1000-
     """System specific RAW data."""
 
+    @override
     def __new__(cls, value: int, /) -> Self:
         """Create enum member."""
         obj = int.__new__(cls, value)
         obj._value_ = value
         return obj
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> CziCompressionType:
         if not isinstance(value, int | numpy.integer):
@@ -6194,6 +6329,7 @@ class CziCompressionType(enum.IntEnum):
         obj._name_ = base._name_
         return obj
 
+    @override
     def __str__(self) -> str:
         return f'{self.name} ({self._value_})'
 
@@ -6203,10 +6339,9 @@ class CziCompressionType(enum.IntEnum):
         """Return decoder function for compression type value.
 
         Resolved lazily on first call per value and cached.
-        For JPEG XR (value 4), use :py:func:`imagecodecs.jpegxr_decode`.
-        Set the ``CZIFILE_JPEGXR_DECODER`` environment variable to
-        ``'wic'`` to prefer :py:func:`imagecodecs.wic_decode` on Windows
-        when available.
+        For JPEG XR (value 4), use ``imagecodecs.jpegxr_decode``.
+        Set the ``CZIFILE_JPEGXR_DECODER`` environment variable to ``'wic'``
+        to prefer ``imagecodecs.wic_decode`` on Windows when available.
 
         Parameters:
             value:
@@ -6227,9 +6362,8 @@ class CziCompressionType(enum.IntEnum):
                     'CZIFILE_JPEGXR_DECODER', 'jpegxr'
                 ).lower()
                 if name not in {'wic', 'jpegxr'}:
-                    logger().warning(
-                        f'invalid CZIFILE_JPEGXR_DECODER={name!r}'
-                    )
+                    msg = f'invalid CZIFILE_JPEGXR_DECODER={name!r}'
+                    warnings.warn(msg, UserWarning, stacklevel=2)
                 if name == 'wic' and imagecodecs.WIC.available:
                     decoder = imagecodecs.wic_decode
                 else:
@@ -6266,6 +6400,7 @@ class CziPyramidType(enum.IntEnum):
     MULTI_SUBBLOCK = 2
     """Multi subblock pyramid."""
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> CziPyramidType:
         obj = int.__new__(cls, -1)
@@ -6295,6 +6430,7 @@ class CziEventType(enum.IntEnum):
     TRIGGER = 4
     """Trigger signal detected on user port of electronic module."""
 
+    @override
     @classmethod
     def _missing_(cls, value: object, /) -> CziEventType:
         obj = int.__new__(cls, -1)
@@ -6553,7 +6689,7 @@ CONVERT_PIXELTYPE: dict[
     ): convert_bgra32_bgr96float,
     # (CziPixelType.BGRA32, CziPixelType.BGRA32)
 }
-"""Map of (source, target) CziPixelType pairs to converter functions."""
+"""Map of (source, target) pixel type pairs to converter functions."""
 
 
 def normalize_pyramid_scale(
@@ -6638,7 +6774,7 @@ def match_filename(filename: str, /) -> tuple[str, int]:
 
 
 def parse_datetime(value: str | None, /) -> numpy.datetime64 | None:
-    """Parse CZI datetime metadata, or return None if unavailable."""
+    """Return parsed CZI datetime metadata, if any."""
     if not value or value.startswith('0001-01-01T00:00:00'):
         return None
     try:
@@ -6652,7 +6788,7 @@ class DecodeCache:
     """FIFO subblock decode cache keyed by file offset.
 
     Caching is applied only to compressed subblocks.
-    Disabled by default (maxsize=0).
+    Disabled by default (``maxsize=0``).
 
     """
 
@@ -6679,14 +6815,14 @@ class DecodeCache:
         self._maxsize = max(0, maxsize)
 
     def get(self, key: int, /) -> NDArray[Any] | None:
-        """Return cached array for key, or None if absent or disabled."""
+        """Return cached array for ``key``, or None if not cached."""
         data = self._data
         if data is None:
             return None
         return data.get(key)
 
     def put(self, key: int, value: NDArray[Any], /) -> None:
-        """Store value under key, evicting oldest entry if at capacity."""
+        """Store ``value`` under ``key``, evicting oldest entry if full."""
         data = self._data
         if data is None:
             return
@@ -6705,10 +6841,11 @@ class DecodeCache:
 
         Parameters:
             maxsize:
-                Maximum number of entries. 0 disables and clears cache.
+                Maximum number of entries. ``0`` disables and clears cache.
 
         Raises:
-            ValueError: maxsize is negative.
+            ValueError:
+                ``maxsize`` is negative.
 
         """
         if maxsize < 0:
@@ -6732,11 +6869,10 @@ class DecodeCache:
 
         Restores previous size and cached entries on exit, including
         when a generator using this context is closed.
-        When maxsize is 0, the cache is left unchanged.
 
         Parameters:
             maxsize:
-                Temporary cache size. 0 to leave unchanged.
+                Temporary cache size. ``0`` to leave unchanged.
 
         """
         if maxsize == 0:
@@ -6753,7 +6889,12 @@ class DecodeCache:
 
 
 def logger() -> logging.Logger:
-    """Return module logger."""
+    """Return logger for czifile module.
+
+    Returns:
+        Logger named ``'czifile'``.
+
+    """
     return logging.getLogger('czifile')
 
 
@@ -6767,40 +6908,51 @@ def create_output(
     suffix: str | None = None,
     fillvalue: ArrayLike | None = None,
 ) -> NDArray[Any] | numpy.memmap[Any, Any]:
-    """Return NumPy array where data of shape and dtype can be copied.
+    """Return NumPy array of shape and dtype for writing data into.
 
     Parameters:
         out:
-            Kind of array of ``shape`` and ``dtype`` to return:
+            Destination used for returned array.
 
-                ``None``:
-                    Return new array.
-                ``numpy.ndarray``:
-                    Return view of existing array.
-                ``'memmap'`` or ``'memmap:tempdir'``:
-                    Return memory-map to array stored in temporary binary file.
-                ``str`` or open file:
-                    Return memory-map to array stored in specified binary file.
+            - ``None``:
+              Return new array.
+            - ``numpy.ndarray``:
+              Return view of existing array.
+            - ``'memmap'`` or ``'memmap:<dir>'``:
+              Return memory-map to array stored in temporary binary file
+              in the system temporary directory or in ``<dir>``.
+            - ``str`` or open file:
+              Return memory-map to array stored in specified binary file.
+
         shape:
             Shape of array to return.
+            If ``out`` is an existing array, it must be reshapable
+            to ``shape``.
         dtype:
             Data type of array to return.
-            If ``out`` is an existing array, ``dtype`` must be castable to its
-            data type.
+            If ``None``, use the NumPy default ``float64``.
+            If ``out`` is an existing array, ``dtype`` must be safely
+            castable to its data type.
         mode:
-            File mode to create memory-mapped array.
-            Default: ``'w+'``. Creates new or overwrites existing file for
-            reading and writing.
+            File mode for memory-mapped array, passed to ``numpy.memmap``.
+
+            - ``'w+'`` (default):
+              create or overwrite file for reading and writing.
+            - ``'r+'``: open existing file for reading and writing.
+            - ``'r'``: open file read-only.
+            - ``'c'``: open file copy-on-write.
+
+            Ignored if ``out`` is ``None`` or an existing array.
         suffix:
-            Suffix of ``NamedTemporaryFile`` if ``out`` is ``'memmap'``.
-            Default: ``'.memmap'``.
+            Temporary file suffix for memory-mapped output.
+            Defaults to ``'.memmap'``.
         fillvalue:
             Value to initialize output array.
             Must be broadcastable to ``shape``.
-            By default, return uninitialized array.
+            If ``None`` (default), leave the output uninitialized.
 
     Returns:
-        NumPy array or memory-mapped array of ``shape`` and ``dtype``.
+        Array of ``shape`` and ``dtype``, as view, new array, or memory-map.
 
     Raises:
         ValueError:
@@ -6849,7 +7001,7 @@ def create_output(
 def product(iterable: Iterable[int], /) -> int:
     """Return product of integers.
 
-    Like math.prod, but does not overflow with numpy arrays.
+    Like ``math.prod``, but does not overflow with NumPy arrays.
 
     """
     prod = 1
@@ -6869,10 +7021,15 @@ def xml2dict(
     """Return XML as dictionary.
 
     Parameters:
-        xml: XML element to convert.
-        sanitize: Remove namespace prefix from etree element tags.
-        prefix: Prefixes for dictionary keys.
-        sep: Sequence separator. Pass empty string to disable sequence parsing.
+        xml:
+            XML element to convert.
+        sanitize:
+            Remove namespace prefix from etree element tags.
+        prefix:
+            Prefixes for dictionary keys.
+        sep:
+            Sequence separator.
+            Pass empty string to disable sequence parsing.
 
     Examples:
         >>> xml2dict(
@@ -6960,7 +7117,7 @@ def asbool(
     true: Sequence[str | bytes] | None = None,
     false: Sequence[str | bytes] | None = None,
 ) -> bool:
-    """Return string as bool if possible, else raise TypeError.
+    """Return string as boolean if possible, else raise TypeError.
 
     Custom ``true`` and ``false`` sequences must contain lowercase strings.
 
@@ -7012,7 +7169,8 @@ def default_maxworkers() -> int:
         try:
             return max(1, int(value))
         except ValueError:
-            logger().warning(f'invalid CZIFILE_NUM_THREADS={value!r}')
+            msg = f'invalid CZIFILE_NUM_THREADS={value!r}'
+            warnings.warn(msg, UserWarning, stacklevel=2)
     cpu_count = getattr(os, 'process_cpu_count', os.cpu_count)()
     if cpu_count is None:
         return 1
@@ -7038,11 +7196,19 @@ FILE_EXTENSIONS = {
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Command line usage main function.
+    """Run command line interface.
 
     Preview image and metadata in specified files or all files in directory.
 
     ``python -m czifile file_or_directory``
+
+    Parameters:
+        argv:
+            Command line arguments including program name.
+            By default, use ``sys.argv``.
+
+    Returns:
+        Exit status code, ``0`` for success.
 
     """
     import argparse
@@ -7084,6 +7250,7 @@ def main(argv: list[str] | None = None) -> int:
     class DimAction(argparse.Action):
         """Record dimension arguments in the order they appear on the CLI."""
 
+        @override
         def __call__(
             self,
             parser: argparse.ArgumentParser,
@@ -7222,7 +7389,7 @@ def main(argv: list[str] | None = None) -> int:
         files = args.files
 
     def show_czi(czi: CziImage, /, *, plot: bool = True) -> bool:
-        """Print and optionally plot one CziImage. Return True if plotted."""
+        """Print and optionally plot CziImage, return ``True`` if plotted."""
         print(czi)
         print()
         try:
