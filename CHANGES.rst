@@ -4,6 +4,10 @@
 Revisions
 =========
 
+2027.1.1
+
+- Fix BGRA32 to BGR48 conversion.
+
 2026.12.12
 
 - Warn about invalid CZIFILE_* environment variables via warnings.
