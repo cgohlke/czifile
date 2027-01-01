@@ -1,6 +1,6 @@
 # czifile.py
 
-# Copyright (c) 2013-2026, Christoph Gohlke
+# Copyright (c) 2013-2027, Christoph Gohlke
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -51,7 +51,7 @@ ZISRAW segments and file-level attachments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.12.12
+:Version: 2027.1.1
 :DOI: `10.5281/zenodo.14948581 <https://doi.org/10.5281/zenodo.14948581>`_
 
 Quickstart
@@ -75,14 +75,18 @@ This revision was tested with the following requirements and dependencies
 (other versions may work):
 
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
-- `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2026.11.11
+- `Numpy <https://pypi.org/project/numpy>`_ 2.6.0
+- `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2027.1.1
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2027.1.1 (optional)
 
 Revisions
 ---------
+
+2027.1.1
+
+- Fix BGRA32 to BGR48 conversion.
 
 2026.12.12
 
@@ -401,7 +405,7 @@ View the images and metadata in a CZI file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.12.12'
+__version__ = '2027.1.1'
 
 __all__ = [
     'CONVERT_PIXELTYPE',
@@ -713,7 +717,7 @@ class BinaryFile:
                     # accept 'rb'/'r+b'
                     mode = mode[:-1]  # type: ignore[assignment]
                 if mode not in {'r', 'r+'}:
-                    msg = f'invalid {mode=!r}'
+                    msg = f'invalid {mode=!r}'  # type: ignore[unreachable]
                     raise ValueError(msg)
             self._path = os.path.abspath(file)
             self._close = True
@@ -6470,7 +6474,7 @@ def convert_float_word(data: NDArray[Any], /) -> NDArray[Any]:
 
 def convert_gray32float_bgr24(data: NDArray[Any], /) -> NDArray[Any]:
     """Return BGR24 from GRAY32FLOAT."""
-    return numpy.tile(
+    return numpy.tile(  # type: ignore[no-any-return]
         numpy.clip(numpy.nan_to_num(data), 0, 255).astype(numpy.uint8),
         (1, 1, 3),
     )
@@ -6478,7 +6482,7 @@ def convert_gray32float_bgr24(data: NDArray[Any], /) -> NDArray[Any]:
 
 def convert_gray32float_bgr48(data: NDArray[Any], /) -> NDArray[Any]:
     """Return BGR48 from GRAY32FLOAT."""
-    return numpy.tile(
+    return numpy.tile(  # type: ignore[no-any-return]
         numpy.clip(numpy.nan_to_num(data), 0, 65535).astype(numpy.uint16),
         (1, 1, 3),
     )
@@ -6497,13 +6501,13 @@ def convert_gray32float_bgra32(data: NDArray[Any], /) -> NDArray[Any]:
 def convert_bgr_gray8(data: NDArray[Any], /) -> NDArray[Any]:
     """Return GRAY8 from BGR(A)."""
     data = data[..., :3].sum(axis=-1, dtype=numpy.uint32, keepdims=True)
-    return ((data + 1) // 3).astype(numpy.uint8)
+    return ((data + 1) // 3).astype(numpy.uint8)  # type: ignore[no-any-return]
 
 
 def convert_bgr_gray16(data: NDArray[Any], /) -> NDArray[Any]:
     """Return GRAY16 from BGR(A)."""
     data = data[..., :3].sum(axis=-1, dtype=numpy.uint32, keepdims=True)
-    return ((data + 1) // 3).astype(numpy.uint16)
+    return ((data + 1) // 3).astype(numpy.uint16)  # type: ignore[no-any-return]
 
 
 def convert_bgr_gray32float(data: NDArray[Any], /) -> NDArray[Any]:
@@ -6516,7 +6520,7 @@ def convert_bgr_gray32float(data: NDArray[Any], /) -> NDArray[Any]:
 def convert_bgr48_gray8(data: NDArray[Any], /) -> NDArray[Any]:
     """Return GRAY8 from BGR48."""
     data = data[..., :3].sum(axis=-1, dtype=numpy.uint32, keepdims=True)
-    return (((data + 1) // 3) >> 8).astype(numpy.uint8)
+    return (((data + 1) // 3) >> 8).astype(numpy.uint8)  # type: ignore[no-any-return]
 
 
 def convert_bgr96float_gray8(data: NDArray[Any], /) -> NDArray[Any]:
@@ -6578,9 +6582,7 @@ def convert_bgr48_bgra32(data: NDArray[Any], /) -> NDArray[Any]:
 
 def convert_bgra32_bgr48(data: NDArray[Any], /) -> NDArray[Any]:
     """Return BGR48 from BGRA32."""
-    data = data[..., :3].astype(numpy.uint16)
-    data <<= 8
-    return data
+    return data[..., :3].astype(numpy.uint16)
 
 
 def convert_gray8_bgr48(data: NDArray[Any], /) -> NDArray[Any]:
@@ -7186,7 +7188,7 @@ def askopenfilename(**kwargs: Any) -> str:
     root.update()
     filenames = filedialog.askopenfilename(**kwargs)
     root.destroy()
-    return filenames
+    return filenames  # type: ignore[return-value]
 
 
 FILE_EXTENSIONS = {
