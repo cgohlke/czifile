@@ -1,6 +1,6 @@
 # czifile/tests/test_czifile.py
 
-# Copyright (c) 2013-2026, Christoph Gohlke
+# Copyright (c) 2013-2027, Christoph Gohlke
 # All rights reserved.
 #
 # Redistribution and use in source and binary forms, with or without
@@ -33,7 +33,7 @@
 
 """Unittests for the czifile package.
 
-:Version: 2026.12.12
+:Version: 2027.1.1
 
 """
 
@@ -1915,22 +1915,27 @@ def test_pixeltype_bgra_opaque() -> None:
 
 def test_pixeltype_conversions() -> None:
     """Test cross-family pixeltype conversions via pixeltype= override."""
-    # Uses two files that are present in the standard test data set:
+    # Uses three files that are present in the standard test data set:
     #   c1_bgr24.czi - BGR24 source (B == G == R, grayscale encoded as BGR)
     #   c2_gray8_gray16.czi - mixed GRAY8 (C=0) / GRAY16 (C=1) source
+    #   Z-Stack-Anno_RGB.czi - BGRA32 source (color)
     # Conversions tested:
     # BGR24 -> GRAY8        simple mean of B+G+R, cast to uint8
     # BGR24 -> BGRA32       BGR channels copied, alpha channel opaque (255)
     # BGR24 -> GRAY32FLOAT  mean of B+G+R as float32
     # GRAY8 -> BGR24        each gray value tiled into B=G=R, dtype preserved
     # GRAY16 -> BGR24       each channel >> 8 cast to uint8, tiled into B=G=R
+    # BGRA32 -> BGR48       alpha dropped, values widened without scaling
 
     bgr_fname = DATA / 'pylibCZIrw/c1_bgr24.czi'
     mix_fname = DATA / 'pylibCZIrw/c2_gray8_gray16.czi'
+    bgra_fname = DATA / 'CZI-testimages/Z-Stack-Anno_RGB.czi'
     if not bgr_fname.exists():
         pytest.skip(f'{bgr_fname!r} not found')
     if not mix_fname.exists():
         pytest.skip(f'{mix_fname!r} not found')
+    if not bgra_fname.exists():
+        pytest.skip(f'{bgra_fname!r} not found')
 
     with CziFile(bgr_fname) as czi:
         img_bgr = czi.scenes[0]
@@ -1987,6 +1992,13 @@ def test_pixeltype_conversions() -> None:
         assert array_equal(arr16_bgr[:, :, 0], expected_ch)
         assert array_equal(arr16_bgr[:, :, 1], expected_ch)
         assert array_equal(arr16_bgr[:, :, 2], expected_ch)
+
+    with CziFile(bgra_fname) as czi:
+        img = czi.scenes[0](Z=0)
+        arr_bgra = img.asarray()
+        arr48 = img(pixeltype=CziPixelType.BGR48).asarray()
+        assert arr48.dtype == numpy.dtype('uint16')
+        assert array_equal(arr48, arr_bgra[..., :3])
 
 
 def test_storedsize_regular() -> None:
@@ -3983,7 +3995,6 @@ def test_glob(filename: str) -> None:
                 _ = level.channels
 
                 if level.compression in (
-                    CziCompressionType.JPEG,
                     CziCompressionType.JPEGLL,
                     CziCompressionType.LZW,
                     CziCompressionType.UNKNOWN,
