@@ -20,7 +20,7 @@ ZISRAW segments and file-level attachments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.12.12
+:Version: 2027.1.1
 :DOI: `10.5281/zenodo.14948581 <https://doi.org/10.5281/zenodo.14948581>`_
 
 Quickstart
@@ -44,14 +44,18 @@ This revision was tested with the following requirements and dependencies
 (other versions may work):
 
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
-- `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2026.11.11
+- `Numpy <https://pypi.org/project/numpy>`_ 2.6.0
+- `Imagecodecs <https://pypi.org/project/imagecodecs>`_ 2027.1.1
 - `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2027.1.1 (optional)
 
 Revisions
 ---------
+
+2027.1.1
+
+- Fix BGRA32 to BGR48 conversion.
 
 2026.12.12
 
